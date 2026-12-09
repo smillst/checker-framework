@@ -19,6 +19,7 @@ import org.checkerframework.framework.type.AnnotatedTypeMirror.AnnotatedIntersec
 import org.checkerframework.framework.type.AnnotatedTypeMirror.AnnotatedTypeVariable;
 import org.checkerframework.framework.type.AnnotatedTypeMirror.AnnotatedWildcardType;
 import org.checkerframework.framework.type.QualifierHierarchy;
+import org.checkerframework.framework.util.typeinference8.util.Java8InferenceContext;
 import org.checkerframework.framework.util.typeinference8.util.Java8InferenceContext.ReplacedTypes;
 import org.checkerframework.framework.util.typeinference8.util.Theta;
 import org.checkerframework.javacutil.BugInCF;
@@ -42,17 +43,19 @@ import org.checkerframework.javacutil.BugInCF;
  * <ul>
  *   <li>the primary annotations of a type whose {@link AbstractType#ignoreAnnotations} is true,
  *       including those of its bounds if it is a type variable or a wildcard, and
- *   <li>the annotations at an <em>ignored position</em>: a position in a {@link ProperType} that
- *       {@link AbstractType#applyInstantiations} created, at which it replaced a use of an
- *       inference variable by the variable's instantiation, and either:
+ *   <li>the annotations at an <em>ignored position</em> of a {@link ProperType}. {@link
+ *       AbstractType#applyInstantiations} makes a proper type by replacing each use of an inference
+ *       variable with the variable's instantiation. A position in the result is ignored if either:
  *       <ul>
- *         <li>that instantiation ignores annotations, and the use does not have a non-polymorphic
- *             primary annotation in every qualifier hierarchy (if it does, then those annotations
- *             replace the instantiation's; see {@link UseOfVariable#applyInstantiations}), or
- *         <li>the corresponding position of that instantiation is an ignored position of it.
+ *         <li>a use was replaced there, the instantiation ignores annotations, and the use lacks a
+ *             non-polymorphic primary annotation in some qualifier hierarchy. (If the use has one
+ *             in every hierarchy, then those annotations replace the instantiation's; see {@link
+ *             UseOfVariable#applyInstantiations}.)
+ *         <li>it is within a replaced use, at an ignored position of the instantiation.
  *       </ul>
  *       The type's {@link ProperType#getOrigin() origin} is the type before instantiations were
- *       applied; it has a use of an inference variable at each ignored position.
+ *       applied. The origin has a use of an inference variable at or enclosing each ignored
+ *       position.
  * </ul>
  *
  * <p>The <em>current instantiation</em> of an inference variable is its instantiation at this
@@ -83,7 +86,10 @@ final class IgnoredAnnotations {
    *   <li>If the primary annotations of {@code sup} are ignored, then they are replaced with top
    *       annotations.
    *   <li>Ignored annotations elsewhere in either type are replaced with the annotations at the
-   *       corresponding position in the other type.
+   *       corresponding position in the other type. Positions correspond after {@code sub}, or its
+   *       component type if both types are arrays, is viewed as the class of {@code sup} or of its
+   *       component type. If {@code sub} is a type variable and {@code sup} is a declared type,
+   *       then the result holds the upper bound of {@code sub} rather than {@code sub} itself.
    * </ul>
    *
    * <p>If neither type has ignored annotations, the result holds the types' own annotated types;
@@ -107,6 +113,43 @@ final class IgnoredAnnotations {
         && !mayHaveIgnoredPositions) {
       return new ReplacedTypes(upToDateSub.getAnnotatedType(), upToDateSup.getAnnotatedType());
     }
+    if (mayHaveIgnoredPositions) {
+      if (upToDateSub.getTypeKind() == TypeKind.ARRAY
+          && upToDateSup.getTypeKind() == TypeKind.ARRAY) {
+        AbstractType subComponent = upToDateSub.getComponentType();
+        AbstractType supComponent = upToDateSup.getComponentType();
+        if (subComponent != null
+            && supComponent != null
+            && subComponent.isProper()
+            && supComponent.isProper()) {
+          // Replace within the component types, so that each is viewed as the class of the other
+          // as below.
+          ReplacedTypes components =
+              replaceIgnoredForSubtype(subComponent, supComponent, qh, types);
+          AnnotatedArrayType subArray =
+              (AnnotatedArrayType) upToDateSub.getAnnotatedType().deepCopy();
+          AnnotatedArrayType supArray =
+              (AnnotatedArrayType) upToDateSup.getAnnotatedType().deepCopy();
+          subArray.setComponentType(components.type1());
+          supArray.setComponentType(components.type2());
+          if (upToDateSub.ignoreAnnotations) {
+            subArray.replaceAnnotations(qh.getBottomAnnotations());
+          }
+          if (upToDateSup.ignoreAnnotations) {
+            supArray.replaceAnnotations(qh.getTopAnnotations());
+          }
+          return new ReplacedTypes(subArray, supArray);
+        }
+      }
+      if (isTypeVariable(upToDateSub) && upToDateSup.getTypeKind() == TypeKind.DECLARED) {
+        // The type hierarchy compares a type variable with a declared type by the type variable's
+        // upper bound, so pair the positions of that bound.
+        AbstractType bound = upperBoundIfTypeVariable(upToDateSub);
+        if (bound.isProper()) {
+          return replaceIgnoredForSubtype(bound, upToDateSup, qh, types);
+        }
+      }
+    }
     AbstractType subAsSuper = upToDateSub;
     if (mayHaveIgnoredPositions) {
       // Compare the type arguments of the same class, so that corresponding positions line up.
@@ -115,7 +158,7 @@ final class IgnoredAnnotations {
     AnnotatedTypeMirror subATM = subAsSuper.getAnnotatedType().deepCopy();
     AnnotatedTypeMirror supATM = upToDateSup.getAnnotatedType().deepCopy();
     if (mayHaveIgnoredPositions) {
-      replaceIgnoredPositions(
+      replaceIgnoredWithCorresponding(
           subATM,
           supATM,
           ignoredPositions(subAsSuper, subATM, qh),
@@ -131,8 +174,8 @@ final class IgnoredAnnotations {
   }
 
   /**
-   * Returns the annotated types of {@code type1} and {@code type2}, which have the same Java type,
-   * with their ignored annotations replaced.
+   * Returns the annotated types of {@code type1} and {@code type2} with their ignored annotations
+   * replaced.
    *
    * <ul>
    *   <li>Each ignored annotation of {@code type1} is replaced by the annotation at the
@@ -165,7 +208,7 @@ final class IgnoredAnnotations {
     AnnotatedTypeMirror atm1 = upToDate1.getAnnotatedType().deepCopy();
     AnnotatedTypeMirror atm2 = upToDate2.getAnnotatedType().deepCopy();
     if (mayHaveIgnoredPositions) {
-      replaceIgnoredPositions(
+      replaceIgnoredWithCorresponding(
           atm1, atm2, ignoredPositions(upToDate1, atm1, qh), ignoredPositions(upToDate2, atm2, qh));
     }
     if (upToDate1.ignoreAnnotations) {
@@ -189,8 +232,8 @@ final class IgnoredAnnotations {
    *       annotated types.
    *   <li>Otherwise, return copies of the two supertypes in which each ignored position of one gets
    *       the annotations of the corresponding position of the other (see {@link
-   *       #replaceIgnoredPositions}), except that a type variable is returned itself, with no
-   *       annotations replaced.
+   *       #replaceIgnoredWithCorresponding}), except that a type variable is returned itself, with
+   *       no annotations replaced.
    * </ol>
    *
    * <p>This method does not replace primary annotations that are ignored because of {@link
@@ -229,7 +272,7 @@ final class IgnoredAnnotations {
     }
     AnnotatedTypeMirror atm1 = asSuper1.getAnnotatedType().deepCopy();
     AnnotatedTypeMirror atm2 = asSuper2.getAnnotatedType().deepCopy();
-    replaceIgnoredPositions(
+    replaceIgnoredWithCorresponding(
         atm1, atm2, ignoredPositions(asSuper1, atm1, qh), ignoredPositions(asSuper2, atm2, qh));
     // A type variable is returned itself, because the least upper bound or greatest lower bound
     // needs it rather than its upper bound.  TODO: Replace the ignored positions within the upper
@@ -248,8 +291,8 @@ final class IgnoredAnnotations {
    *
    * <p>This method is not commutative: it tests only the ignored positions of {@code type}, and
    * only {@code other} is replaced by its upper bound. For example, if {@code type} has an ignored
-   * position and {@code other} has no origin, then {@code ignoredPositionsStayIgnored(type, other)}
-   * may be false, but {@code ignoredPositionsStayIgnored(other, type)} is true.
+   * position and {@code other} has no origin, then {@code ignoredPositionsCorrespondToIgnored(type,
+   * other)} may be false, but {@code ignoredPositionsCorrespondToIgnored(other, type)} is true.
    *
    * @param type a type
    * @param other a type
@@ -260,7 +303,7 @@ final class IgnoredAnnotations {
    * @return true if every ignored position of {@code type} that corresponds to a position of {@code
    *     other} corresponds to an ignored position of {@code other}
    */
-  static boolean ignoredPositionsStayIgnored(
+  static boolean ignoredPositionsCorrespondToIgnored(
       AbstractType type,
       AbstractType other,
       TypeMirror resultType,
@@ -332,6 +375,37 @@ final class IgnoredAnnotations {
     }
   }
 
+  /**
+   * Returns true if, at each pair of corresponding positions of {@code atm1} and {@code atm2} that
+   * both have an enclosing type, each of the enclosing types is a subtype of the other.
+   *
+   * @param atm1 a type
+   * @param atm2 a type
+   * @param context the context
+   * @return true if the corresponding enclosing types of {@code atm1} and {@code atm2} are subtypes
+   *     of each other
+   */
+  static boolean enclosingTypesAreMutualSubtypes(
+      AnnotatedTypeMirror atm1, AnnotatedTypeMirror atm2, Java8InferenceContext context) {
+    // The type hierarchy does not compare enclosing types, so
+    // Java8InferenceContext#areMutualSubtypes
+    // does not either.
+    return allCorrespondingPositionsMatch(
+        atm1,
+        atm2,
+        (position1, position2) -> {
+          if (position1 instanceof AnnotatedDeclaredType declared1
+              && position2 instanceof AnnotatedDeclaredType declared2) {
+            AnnotatedDeclaredType enclosing1 = declared1.getEnclosingType();
+            AnnotatedDeclaredType enclosing2 = declared2.getEnclosingType();
+            return enclosing1 == null
+                || enclosing2 == null
+                || context.areMutualSubtypes(enclosing1, enclosing2);
+          }
+          return true;
+        });
+  }
+
   // //////////////////////////////////////////////////////////////////////////
   // Private methods appear below; package-protected methods appear above
   //
@@ -365,19 +439,22 @@ final class IgnoredAnnotations {
   }
 
   /**
-   * Returns {@code type} brought up to date. If {@code type} is a proper type with an origin (see
-   * {@link ProperType#getOrigin}), the result is its origin with the current instantiations applied
-   * and with the primary annotations of {@code type}; otherwise, it is {@code type} itself. The
-   * result is {@code type} itself if none of those instantiations has changed since {@code type}
-   * was made, or if a variable that its origin contains no longer has an instantiation. Otherwise,
-   * the result can differ from {@code type} at positions whose instantiation changed. The ignored
-   * positions of a type are found from the current instantiations, so its annotated type must be
-   * made from them too.
+   * Returns {@code type} brought up to date with the current instantiations.
+   *
+   * <ul>
+   *   <li>If {@code type} has no origin (see {@link ProperType#getOrigin}), returns {@code type}.
+   *   <li>Otherwise, returns its origin with the current instantiations applied and with the
+   *       primary annotations of {@code type}. That is {@code type} itself if no instantiation of a
+   *       variable that the origin contains has changed since {@code type} was made, or if one of
+   *       those variables no longer has an instantiation.
+   * </ul>
    *
    * @param type a type
    * @return {@code type} brought up to date
    */
   private static AbstractType upToDate(AbstractType type) {
+    // The ignored positions of a type are found from the current instantiations, so its annotated
+    // type must be made from them too.
     return type.getOrigin() != null ? type.applyInstantiations() : type;
   }
 
@@ -449,6 +526,7 @@ final class IgnoredAnnotations {
     if (origin == null) {
       return Collections.emptySet();
     }
+    // The JDK has no identity-set type, so the return type cannot say that the set uses identity.
     Set<AnnotatedTypeMirror> result = Collections.newSetFromMap(new IdentityHashMap<>());
     collectIgnoredPositions(
         origin.getAnnotatedType(),
@@ -583,9 +661,8 @@ final class IgnoredAnnotations {
   }
 
   /**
-   * Calls {@link #collectIgnoredPositions} on corresponding elements of the two lists, which have
-   * the same length because {@code appliedTypes} was made from {@code origins} by applying
-   * instantiations.
+   * Calls {@link #collectIgnoredPositions} on corresponding elements of the two lists. Throws
+   * {@link BugInCF} if the lists have different lengths.
    *
    * @param origins types that may contain uses of the inference variables in {@code map}
    * @param appliedTypes {@code origins} with the current instantiations of those variables applied
@@ -654,7 +731,7 @@ final class IgnoredAnnotations {
    * @param ignored1 the ignored positions of {@code atm1}
    * @param ignored2 the ignored positions of {@code atm2}
    */
-  private static void replaceIgnoredPositions(
+  private static void replaceIgnoredWithCorresponding(
       AnnotatedTypeMirror atm1,
       AnnotatedTypeMirror atm2,
       Set<AnnotatedTypeMirror> ignored1,
@@ -812,11 +889,11 @@ final class IgnoredAnnotations {
   }
 
   /**
-   * Adds the pair of {@code atm1} and {@code atm2} to {@code visited}, which maps a type to the
-   * types with which it has been paired. Types are compared by identity, because distinct positions
-   * can hold equal types.
+   * Adds the pair of {@code atm1} and {@code atm2} to {@code visited}. Types are compared by
+   * identity, because distinct positions can hold equal types.
    *
-   * @param visited the pairs visited so far; side-effected by this method
+   * @param visited the pairs visited so far, as a map from a type to the types with which it has
+   *     been paired; side-effected by this method
    * @param atm1 the first type of the pair
    * @param atm2 the second type of the pair
    * @return true if the pair was not already in {@code visited}
