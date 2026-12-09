@@ -37,10 +37,10 @@ public class ProperType extends AbstractType {
   private final AnnotatedTypeMirror type;
 
   /**
-   * Maps each polymorphic qualifier (in the type of the method or constructor being invoked) to the
-   * qualifier variable that stands for it at this invocation. When this type's primary annotations
-   * are used as qualifiers (see {@link #getQualifiers}), a polymorphic qualifier that is a key is
-   * replaced by its variable.
+   * Maps each polymorphic qualifier "formal" (in the type of the method or constructor being
+   * invoked) to the qualifier variable "actual" that stands for it at this invocation. When this
+   * type's primary annotations are used as qualifiers (see {@link #getQualifiers}), a polymorphic
+   * qualifier that is a key is replaced by its variable.
    */
   private final AnnotationMirrorMap<QualifierVar> qualifierVars;
 

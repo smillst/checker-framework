@@ -218,8 +218,8 @@ public class VariableBounds {
 
   /**
    * Returns a number that changes whenever the current instantiation of this variable changes: when
-   * it is set to a type that differs from the current one, or cleared. Setting it to a type equal
-   * to the current one does not change this number.
+   * the instantiation is set to a type that differs from the current one, or cleared. Setting it to
+   * a type equal to the current one does not change this number.
    *
    * @return a number that changes whenever the current instantiation of this variable changes
    */
