@@ -150,8 +150,10 @@ class TypeFromMemberVisitor extends TypeFromTreeVisitor {
    *   <li>if P has the same erasure as the Java type of {@code bindingVariable}, the Java type of
    *       {@code bindingVariable} with the qualifiers of P, as computed by {@link #copyQualifiers};
    *       if {@code copyQualifiers} does not handle the two types, P;
-   *   <li>otherwise, the Java type of {@code bindingVariable} with the qualifiers of P, as computed
-   *       by {@link AnnotatedTypes#asSuper}.
+   *   <li>otherwise, let S be the supertype of P that {@link AnnotatedTypes#asSuper} computes,
+   *       which has the same erasure as the Java type of {@code bindingVariable}. The result is the
+   *       Java type of {@code bindingVariable} with the qualifiers of S, as computed by {@link
+   *       #copyQualifiers}; if {@code copyQualifiers} does not handle the two types, S.
    * </ul>
    *
    * @param bindingVariable a binding variable declared by a {@code var} pattern
@@ -191,7 +193,14 @@ class TypeFromMemberVisitor extends TypeFromTreeVisitor {
           "The type %s of `var` binding variable %s is not a subtype of its Java type %s",
           projectedType, TreeUtils.toStringTruncated(bindingVariable, 65), javacType);
     }
-    return AnnotatedTypes.asSuper(f, projectedType, f.type(bindingVariable));
+    // `asSuper` returns a type whose erasure is that of javac's Java type, but whose type arguments
+    // are those of P, such as List<@Nullable String> for P = ArrayList<@Nullable String> and the
+    // Java type List<? extends CharSequence>.  Copy its qualifiers onto javac's Java type, as for
+    // the same erasure above.
+    AnnotatedTypeMirror projectedSuper =
+        AnnotatedTypes.asSuper(f, projectedType, f.type(bindingVariable));
+    AnnotatedTypeMirror result = f.type(bindingVariable);
+    return copyQualifiers(projectedSuper, result, f) ? result : projectedSuper;
   }
 
   /**
